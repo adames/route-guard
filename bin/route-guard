@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# route-guard -- keep one app on the VPN route
+#
+# Config lives in a small shell file. The script checks the default route,
+# patches settings, and starts or stops the app.
+
+set -euo pipefail
+
+CONFIG="${ROUTE_GUARD_CONFIG:-${1:-$HOME/.config/route-guard/config.sh}}"
+MODE="${2:-${ROUTE_GUARD_MODE:-check}}"
+
+[[ -f "$CONFIG" ]] || {
+  printf 'route-guard: config not found: %s\n' "$CONFIG" >&2
+  exit 1
+}
+
+# shellcheck source=/dev/null
+. "$CONFIG"
+
+: "${APP_NAME:?set APP_NAME in config}"
+: "${PROCESS_NAME:?set PROCESS_NAME in config}"
+: "${CONFIG_FILE:?set CONFIG_FILE in config}"
+: "${LOG_FILE:=$HOME/Library/Logs/route-guard.log}"
+: "${TUNNEL_PATTERN:=utun*}"
+: "${STOP_ON_BAD_ROUTE:=1}"
+
+log() {
+  mkdir -p "$(dirname "$LOG_FILE")"
+  printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >> "$LOG_FILE"
+}
+
+die() {
+  log "ERROR: $*"
+  printf 'route-guard: %s\n' "$*" >&2
+  exit 1
+}
+
+default_iface() {
+  route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}'
+}
+
+iface_ipv4() {
+  local iface="$1"
+  ifconfig "$iface" 2>/dev/null | awk '/^[[:space:]]*inet /{print $2; exit}'
+}
+
+app_is_running() {
+  pgrep -x "$PROCESS_NAME" >/dev/null 2>&1
+}
+
+stop_app() {
+  pkill -x "$PROCESS_NAME" >/dev/null 2>&1 || true
+}
+
+stop_or_die() {
+  local reason="$1"
+  if [[ "$STOP_ON_BAD_ROUTE" == 1 ]] && app_is_running; then
+    stop_app
+    log "stopped $APP_NAME because $reason"
+  fi
+  die "$reason"
+}
+
+set_ini() {
+  local file="$1" section="$2" key="$3" value="$4" tmp
+  mkdir -p "$(dirname "$file")"
+  [[ -f "$file" ]] || : > "$file"
+  tmp="$(mktemp)"
+
+  awk -v section="$section" -v key="$key" -v value="$value" '
+    BEGIN {
+      target = "[" section "]"
+      in_section = 0
+      saw_section = 0
+      wrote = 0
+    }
+    $0 == target {
+      saw_section = 1
+      in_section = 1
+      print
+      next
+    }
+    /^\[/ {
+      if (in_section && !wrote) {
+        print key "=" value
+        wrote = 1
+      }
+      in_section = 0
+      print
+      next
+    }
+    in_section && index($0, key "=") == 1 {
+      if (!wrote) {
+        print key "=" value
+        wrote = 1
+      }
+      next
+    }
+    { print }
+    END {
+      if (!saw_section) {
+        print ""
+        print target
+        print key "=" value
+      }
+      else if (in_section && !wrote) {
+        print key "=" value
+      }
+    }
+  ' "$file" > "$tmp"
+
+  mv "$tmp" "$file"
+}
+
+render_value() {
+  local value="$1" iface="$2" ip="$3"
+  value="${value//'{{iface}}'/$iface}"
+  value="${value//'{{ip}}'/$ip}"
+  printf '%s' "$value"
+}
+
+apply_bindings() {
+  local iface="$1" ip="$2" binding section key value
+
+  if (( ${#SETTINGS[@]} == 0 )); then
+    die "SETTINGS is empty"
+  fi
+
+  for binding in "${SETTINGS[@]}"; do
+    section="${binding%%:*}"
+    binding="${binding#*:}"
+    key="${binding%%=*}"
+    value="${binding#*=}"
+    value="$(render_value "$value" "$iface" "$ip")"
+    set_ini "$CONFIG_FILE" "$section" "$key" "$value"
+  done
+}
+
+current_tunnel() {
+  local iface ip
+  iface="$(default_iface)"
+  [[ -n "$iface" ]] || stop_or_die "no default route"
+
+  case "$iface" in
+    $TUNNEL_PATTERN) ;;
+    *) stop_or_die "default route is $iface, not $TUNNEL_PATTERN" ;;
+  esac
+
+  ip="$(iface_ipv4 "$iface")"
+  [[ -n "$ip" ]] || stop_or_die "$iface has no IPv4 address"
+  printf '%s %s\n' "$iface" "$ip"
+}
+
+open_app() {
+  open -a "$APP_NAME"
+}
+
+main() {
+  local route iface ip before after changed
+  route="$(current_tunnel)"
+  iface="${route%% *}"
+  ip="${route#* }"
+
+  if [[ "$MODE" == check ]]; then
+    printf 'route: %s %s\n' "$iface" "$ip"
+    printf 'config: %s\n' "$CONFIG_FILE"
+    exit 0
+  fi
+
+  before="$(cksum "$CONFIG_FILE" 2>/dev/null || true)"
+  apply_bindings "$iface" "$ip"
+  after="$(cksum "$CONFIG_FILE" 2>/dev/null || true)"
+  [[ "$before" != "$after" ]] && changed=1 || changed=0
+
+  log "bound $APP_NAME to $iface ($ip)"
+
+  case "$MODE" in
+    no-launch)
+      ;;
+    launch)
+      if (( changed )) && app_is_running; then
+        stop_app
+        sleep 2
+      fi
+      if ! app_is_running; then
+        open_app
+      fi
+      ;;
+    *)
+      die "usage: route-guard [config] [check|no-launch|launch]"
+      ;;
+  esac
+}
+
+main
